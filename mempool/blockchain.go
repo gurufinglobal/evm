@@ -81,7 +81,7 @@ func (b *Blockchain) Config() *params.ChainConfig {
 // including block height, timestamp, gas limits, and base fee (if London fork is active).
 // Returns a zero header as placeholder if the context is not yet available.
 func (b *Blockchain) CurrentBlock() *types.Header {
-	ctx, err := b.GetLatestContext()
+	ctx, err := b.newLatestContext()
 	if err != nil {
 		return b.zeroHeader
 	}
@@ -211,8 +211,11 @@ func (b *Blockchain) StateAt(hash common.Hash) (vm.StateDB, error) {
 		return nil, fmt.Errorf("failed to get latest context for StateAt: %w", err)
 	}
 
-	appHash := ctx.BlockHeader().AppHash
-	stateDB := statedb.New(ctx, b.vmKeeper, statedb.NewEmptyTxConfig())
+	// Isolate the StateDB's store and gas meter from other mempool reads.
+	cacheCtx, _ := ctx.CacheContext()
+	cacheCtx = cacheCtx.WithGasMeter(sdktypes.NewInfiniteGasMeter())
+	appHash := cacheCtx.BlockHeader().AppHash
+	stateDB := statedb.New(cacheCtx, b.vmKeeper, statedb.NewEmptyTxConfig())
 
 	b.logger.Debug("StateDB created successfully", "app_hash", common.Hash(appHash).Hex())
 	return stateDB, nil

@@ -21,12 +21,12 @@ import (
 	"cosmossdk.io/log"
 	storetypes "cosmossdk.io/store/types"
 
+	"github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
-// createMockContext creates a basic mock context for testing
-func createMockContext() sdk.Context {
-	return sdk.Context{}.
+func createMockContext(storeKey *storetypes.KVStoreKey) sdk.Context {
+	return testutil.DefaultContext(storeKey, storetypes.NewTransientStoreKey("transient_test")).
 		WithBlockTime(time.Now()).
 		WithBlockHeader(cmtproto.Header{AppHash: []byte("00000000000000000000000000000000")}).
 		WithBlockHeight(1).
@@ -37,6 +37,7 @@ func createMockContext() sdk.Context {
 // to ensure there are no race conditions between these operations.
 func TestBlockchainRaceCondition(t *testing.T) {
 	logger := log.NewNopLogger()
+	storeKey := storetypes.NewKVStoreKey("test")
 
 	// Create mock keepers using generated mocks
 	mockVMKeeper := mocks.NewVMKeeper(t)
@@ -48,10 +49,16 @@ func TestBlockchainRaceCondition(t *testing.T) {
 	}
 
 	// Set up mock expectations for methods that will be called
-	mockVMKeeper.On("GetBaseFee", mock.Anything).Return(big.NewInt(1000000000)).Maybe()         // 1 gwei
-	mockFeeMarketKeeper.On("GetBlockGasWanted", mock.Anything).Return(uint64(10000000)).Maybe() // 10M gas
+	mockVMKeeper.On("GetBaseFee", mock.Anything).Return(big.NewInt(1000000000)).Maybe() // 1 gwei
+	mockFeeMarketKeeper.On("GetBlockGasWanted", mock.Anything).Return(func(ctx sdk.Context) uint64 {
+		ctx.KVStore(storeKey).Get([]byte("gas-wanted"))
+		return 10_000_000
+	}).Maybe()
 	mockVMKeeper.On("GetParams", mock.Anything).Return(vmtypes.DefaultParams()).Maybe()
-	mockVMKeeper.On("GetAccount", mock.Anything, common.Address{}).Return(&statedb.Account{}).Maybe()
+	mockVMKeeper.On("GetAccount", mock.Anything, common.Address{}).Return(func(ctx sdk.Context, _ common.Address) *statedb.Account {
+		ctx.KVStore(storeKey).Get([]byte("account"))
+		return &statedb.Account{Nonce: 1}
+	}).Maybe()
 	mockVMKeeper.On("GetState", mock.Anything, common.Address{}, common.Hash{}).Return(common.Hash{}).Maybe()
 	mockVMKeeper.On("GetCode", mock.Anything, common.Hash{}).Return([]byte{}).Maybe()
 	mockVMKeeper.On("GetCodeHash", mock.Anything, common.Address{}).Return(common.Hash{}).Maybe()
@@ -63,7 +70,7 @@ func TestBlockchainRaceCondition(t *testing.T) {
 
 	// Mock context callback that returns a valid context
 	getCtxCallback := func(height int64, prove bool) (sdk.Context, error) {
-		return createMockContext(), nil
+		return createMockContext(storeKey), nil
 	}
 
 	blockchain := mempool.NewBlockchain(
@@ -97,11 +104,12 @@ func TestBlockchainRaceCondition(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < numIterations; i++ {
 			hash := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
-			_, err := blockchain.StateAt(hash)
+			stateDB, err := blockchain.StateAt(hash)
 			if err != nil {
 				errChan <- err
 				return
 			}
+			stateDB.GetNonce(common.Address{})
 			// Small delay to allow interleaving
 			time.Sleep(time.Microsecond)
 		}
@@ -117,13 +125,19 @@ func TestBlockchainRaceCondition(t *testing.T) {
 	}
 
 	// Basic validation - ensure blockchain still functions correctly after concurrent access
+	cachedCtx, err := blockchain.GetLatestContext()
+	require.NoError(t, err)
+	require.Zero(t, cachedCtx.GasMeter().GasConsumed())
 	header := blockchain.CurrentBlock()
 	require.NotNil(t, header)
 	require.Equal(t, int64(1), header.Number.Int64())
+	require.Equal(t, uint64(10_000_000), header.GasUsed)
 
 	// Ensure StateAt still works after concurrent access
 	hash := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
 	stateDB, err := blockchain.StateAt(hash)
 	require.NoError(t, err)
 	require.NotNil(t, stateDB)
+	require.Equal(t, uint64(1), stateDB.GetNonce(common.Address{}))
+	require.Zero(t, cachedCtx.GasMeter().GasConsumed())
 }
