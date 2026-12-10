@@ -17,10 +17,20 @@ import (
 	"cosmossdk.io/log"
 	storetypes "cosmossdk.io/store/types"
 
+	"github.com/cosmos/cosmos-sdk/client"
 	"github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
+
+type removalTestTxConfig struct {
+	client.TxConfig
+	encodedTx []byte
+}
+
+func (c removalTestTxConfig) TxEncoder() sdk.TxEncoder {
+	return func(sdk.Tx) ([]byte, error) { return c.encodedTx, nil }
+}
 
 func removalTestContext() (sdk.Context, *storetypes.KVStoreKey) {
 	key := storetypes.NewKVStoreKey("removal")
@@ -38,6 +48,8 @@ func removalTestContext() (sdk.Context, *storetypes.KVStoreKey) {
 }
 
 func TestRemovalValidationIsolated(t *testing.T) {
+	tx := &evmtypes.MsgEthereumTx{}
+	encodedTx := []byte("encoded test transaction")
 	for _, tc := range []struct {
 		name   string
 		err    error
@@ -54,8 +66,11 @@ func TestRemovalValidationIsolated(t *testing.T) {
 			pool := &ExperimentalEVMMempool{
 				logger:     log.NewNopLogger(),
 				blockchain: &Blockchain{latestCtx: ctx, logger: log.NewNopLogger()},
-				anteHandler: func(validation sdk.Context, _ sdk.Tx, simulate bool) (sdk.Context, error) {
+				txConfig:   removalTestTxConfig{encodedTx: encodedTx},
+				anteHandler: func(validation sdk.Context, anteTx sdk.Tx, simulate bool) (sdk.Context, error) {
 					require.True(t, simulate)
+					require.Same(t, tx, anteTx)
+					require.Equal(t, encodedTx, validation.TxBytes())
 					require.Equal(t, ctx.GasMeter().Limit(), validation.GasMeter().Limit())
 					require.Equal(t, ctx.BlockGasMeter().Limit(), validation.BlockGasMeter().Limit())
 					require.Equal(t, []byte("4"), validation.KVStore(key).Get([]byte("nonce")))
@@ -68,7 +83,7 @@ func TestRemovalValidationIsolated(t *testing.T) {
 				},
 			}
 			for range 2 {
-				require.Equal(t, tc.remove, pool.shouldRemoveFromEVMPool(nil))
+				require.Equal(t, tc.remove, pool.shouldRemoveFromEVMPool(tx))
 				require.Equal(t, []byte("4"), ctx.MultiStore().GetKVStore(key).Get([]byte("nonce")))
 				require.Equal(t, []byte("100"), ctx.MultiStore().GetKVStore(key).Get([]byte("balance")))
 				require.Equal(t, sdk.Events{sdk.NewEvent("parent")}, ctx.EventManager().Events())
@@ -85,6 +100,7 @@ func TestRemoveConcurrentStateAt(t *testing.T) {
 	pool := &ExperimentalEVMMempool{
 		logger:     log.NewNopLogger(),
 		blockchain: blockchain,
+		txConfig:   removalTestTxConfig{encodedTx: []byte("encoded test transaction")},
 		anteHandler: func(validation sdk.Context, _ sdk.Tx, _ bool) (sdk.Context, error) {
 			validation.KVStore(key).Set([]byte("nonce"), []byte("5"))
 			validation.EventManager().EmitEvent(sdk.NewEvent("validation"))
